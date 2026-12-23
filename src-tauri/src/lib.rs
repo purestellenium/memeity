@@ -486,7 +486,22 @@ fn hide_on_blur(app: &AppHandle) {
     });
 }
 
-#[cfg(not(windows))]
+/// Window managers on Linux can take focus away for a moment while the pane opens (a
+/// shortcut's keyboard grab, focus-stealing prevention), so only hide if it stays away.
+#[cfg(target_os = "linux")]
+fn hide_on_blur(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let Some(win) = pane(&app) else { return };
+        if win.is_visible().unwrap_or(false) && !win.is_focused().unwrap_or(false) {
+            log::info!("pane lost focus; hiding it");
+            hide_pane(&app);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
 fn hide_on_blur(app: &AppHandle) {
     hide_pane(app);
 }
@@ -644,8 +659,39 @@ fn open_local_folder(app: &AppHandle) {
     if let Some((_, dir)) = sync_target(app) {
         let _ = std::fs::create_dir_all(&dir);
         hide_pane(app);
+        #[cfg(target_os = "linux")]
+        {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if !show_in_file_manager(&dir) {
+                    let _ = app.opener().open_path(dir.to_string_lossy(), None::<&str>);
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
         let _ = app.opener().open_path(dir.to_string_lossy(), None::<&str>);
     }
+}
+
+/// Linux: asks the file manager itself to open `dir`. `xdg-open` follows the folder file
+/// association, which on some systems is a web browser. False if no file manager answered.
+#[cfg(target_os = "linux")]
+fn show_in_file_manager(dir: &std::path::Path) -> bool {
+    let Ok(url) = tauri::Url::from_directory_path(dir) else { return false };
+    // dbus-send splits array values at commas.
+    let url = url.as_str().replace(',', "%2C");
+    std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowFolders",
+        ])
+        .arg(format!("array:string:{url}"))
+        .arg("string:")
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Finds (or creates) the "memeity" folder on Drive and starts syncing it.
