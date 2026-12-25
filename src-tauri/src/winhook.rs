@@ -13,6 +13,7 @@
 //! The hook procedure must return quickly (Windows drops slow hooks), so it only decides
 //! "ours or not" and hands everything else to a worker thread.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -94,6 +95,13 @@ fn state() -> &'static Mutex<HookState> {
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 
+/// Counts since recording started, to log why the hook missed a combination (never which
+/// keys): all key events the hook got, the synthetic ones it ignored, and presses of keys
+/// it has no name for.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+static INJECTED: AtomicU32 = AtomicU32::new(0);
+static UNKNOWN: AtomicU32 = AtomicU32::new(0);
+
 /// Starts the worker that acts on hook events. Call once at startup (it's idle until
 /// the hook is installed).
 pub fn init(app: &AppHandle) {
@@ -174,12 +182,25 @@ pub fn start_capture() -> bool {
     if !ensure_hook() {
         return false;
     }
+    for count in [&SEEN, &INJECTED, &UNKNOWN] {
+        count.store(0, Ordering::Relaxed);
+    }
     state().lock().unwrap().recording = true;
     true
 }
 
-pub fn stop_capture() {
+/// `missed`: Settings had to record the combination from its own key events.
+pub fn stop_capture(missed: bool) {
     state().lock().unwrap().recording = false;
+    if missed {
+        log::warn!(
+            "the keyboard hook missed a shortcut being recorded; Settings recorded it instead \
+             (hook saw {} key events: {} synthetic, {} unknown keys)",
+            SEEN.load(Ordering::Relaxed),
+            INJECTED.load(Ordering::Relaxed),
+            UNKNOWN.load(Ordering::Relaxed),
+        );
+    }
 }
 
 fn is_down(vk: u16) -> bool {
@@ -230,7 +251,10 @@ fn handle(msg: u32, vk: u16) -> bool {
         } else {
             match code_for(vk) {
                 Some(code) => Some(format!("{}{code}", mods.accelerator_prefix())),
-                None => return false, // a key memeity can't use: keep waiting
+                None => {
+                    UNKNOWN.fetch_add(1, Ordering::Relaxed);
+                    return false; // a key the hook can't name: Settings gets it instead
+                }
             }
         };
         st.recording = false;
@@ -252,7 +276,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         // SAFETY: for WH_KEYBOARD_LL with HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         // Ignore synthetic input (ours, and instant insert's Ctrl+V).
-        if kb.flags & LLKHF_INJECTED == 0 && handle(wparam as u32, kb.vkCode as u16) {
+        let injected = kb.flags & LLKHF_INJECTED != 0;
+        SEEN.fetch_add(1, Ordering::Relaxed);
+        if injected {
+            INJECTED.fetch_add(1, Ordering::Relaxed);
+        }
+        if !injected && handle(wparam as u32, kb.vkCode as u16) {
             return 1;
         }
     }

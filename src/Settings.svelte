@@ -322,8 +322,21 @@
   function stopRecording() {
     recording = false;
     preview = [];
-    if (nativeCapture) invoke("stop_shortcut_capture");
+    if (nativeCapture) invoke("stop_shortcut_capture", { missed: false });
     nativeCapture = false;
+  }
+
+  /**
+   * The key in the form shortcuts are stored in. Windows shortcuts go by the letter the
+   * layout types (as the system-wide capture reports it), not the key's US position, so
+   * on AZERTY the A key is KeyA there although its `code` is KeyQ.
+   */
+  function keyCodeName(e: KeyboardEvent, windows: boolean) {
+    const isLetter = e.keyCode >= 65 && e.keyCode <= 90;
+    const isDigit = e.keyCode >= 48 && e.keyCode <= 57;
+    if (windows && isLetter) return `Key${String.fromCharCode(e.keyCode)}`;
+    if (windows && isDigit) return `Digit${String.fromCharCode(e.keyCode)}`;
+    return e.code;
   }
 
   /** The shortcut to save, or a message if it isn't usable. */
@@ -374,9 +387,12 @@
       preview = mods; // still holding modifiers
       return;
     }
-    // Capturing system-wide: the finished combination arrives as `shortcut-captured`.
-    if (nativeCapture) return;
-    preview = [...mods, keyLabel(e.code)];
+    // Capturing system-wide, a finished combination arrives as `shortcut-captured` and is
+    // swallowed before it gets here. One that does get here was missed by the hook (some
+    // security and remapping tools hide keys from it), so record it from this event.
+    const code = keyCodeName(e, nativeCapture);
+    if (!code || code === "Unidentified") return;
+    preview = [...mods, keyLabel(code)];
     if (!e.ctrlKey && !e.altKey && !e.metaKey) {
       error = `Include ${isMac ? "Ctrl, Option or Cmd" : `Ctrl, Alt or ${superKey}`} so the shortcut doesn't clash with typing.`;
       return;
@@ -386,10 +402,11 @@
       e.altKey && "alt",
       e.shiftKey && "shift",
       e.metaKey && "super",
-      e.code,
+      code,
     ]
       .filter(Boolean)
       .join("+");
+    if (nativeCapture) invoke("stop_shortcut_capture", { missed: true });
     saveShortcut(accelerator);
   }
 

@@ -316,10 +316,13 @@ pub fn start_shortcut_capture() -> bool {
     false
 }
 
+/// `missed`: the Settings window got a combination the system-wide capture should have.
 #[tauri::command]
-pub fn stop_shortcut_capture() {
+pub fn stop_shortcut_capture(missed: bool) {
     #[cfg(windows)]
-    crate::winhook::stop_capture();
+    crate::winhook::stop_capture(missed);
+    #[cfg(not(windows))]
+    let _ = missed;
 }
 
 /// Tries the current shortcut again (e.g. after quitting the app that had it).
