@@ -1,12 +1,14 @@
 //! Per-device search index: SQLite + FTS5, in the app-data dir. Never stored in the
 //! synced folder (two devices writing one SQLite file through a sync client corrupts it).
 //!
-//! It's a cache: everything in it can be rebuilt from the library and its sidecars.
+//! It's a cache: everything in it can be rebuilt from the library and its sidecars (and
+//! the use history from this device's synced usage file, see usage.rs).
 //! - `memes` remembers each file's content hash (keyed by path + size + mtime, so we
 //!   don't re-hash unchanged files) and whether its text is indexed.
 //! - `meme_fts` holds searchable text per meme (OCR'd or typed). Its `tags` column is
 //!   unused: tags are matched by name in `search` (lib.rs), via `meme_tags`.
 
+use crate::usage::History;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -30,6 +32,21 @@ CREATE TABLE IF NOT EXISTS usage (
     md5       TEXT PRIMARY KEY,
     score     REAL NOT NULL,
     last_used INTEGER NOT NULL
+);
+-- The same uses, but kept for good (the score above forgets): how often each image was
+-- used on each day, and at which hours of the day in each year. Local time. Nothing
+-- reads these yet; they're for a yearly recap.
+CREATE TABLE IF NOT EXISTS use_days (
+    day   TEXT NOT NULL, -- 2027-01-31
+    md5   TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (day, md5)
+);
+CREATE TABLE IF NOT EXISTS use_hours (
+    year  TEXT NOT NULL, -- 2027
+    hour  INTEGER NOT NULL, -- 0 to 23
+    count INTEGER NOT NULL,
+    PRIMARY KEY (year, hour)
 );
 -- What each image (by content hash) means, as a CLIP embedding (see embed.rs): 512 signed
 -- bytes. `engine` says which model made it; ones from another model are never compared.
@@ -193,12 +210,75 @@ impl Index {
             .query_row("SELECT score, last_used FROM usage WHERE md5 = ?1", [&md5], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let score = previous.map_or(0.0, |(score, last)| decayed(score, last, now_ms)) + 1.0;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO usage (md5, score, last_used) VALUES (?1, ?2, ?3)
              ON CONFLICT(md5) DO UPDATE SET score = ?2, last_used = ?3",
             params![md5, score, now_ms],
         )?;
-        Ok(())
+        tx.execute(
+            "INSERT INTO use_days (day, md5, count)
+             VALUES (strftime('%Y-%m-%d', ?1, 'unixepoch', 'localtime'), ?2, 1)
+             ON CONFLICT(day, md5) DO UPDATE SET count = count + 1",
+            params![now_ms / 1000, md5],
+        )?;
+        tx.execute(
+            "INSERT INTO use_hours (year, hour, count)
+             VALUES (strftime('%Y', ?1, 'unixepoch', 'localtime'),
+                     CAST(strftime('%H', ?1, 'unixepoch', 'localtime') AS INTEGER), 1)
+             ON CONFLICT(year, hour) DO UPDATE SET count = count + 1",
+            [now_ms / 1000],
+        )?;
+        tx.commit()
+    }
+
+    /// Every use counted on this device, by day and by hour (for its synced usage file).
+    pub fn history(&self) -> rusqlite::Result<History> {
+        let mut out = History::default();
+        let mut stmt = self.conn.prepare_cached("SELECT day, md5, count FROM use_days")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?)))?;
+        for row in rows {
+            let (day, md5, count) = row?;
+            out.days.entry(day).or_default().insert(md5, count);
+        }
+        let mut stmt = self.conn.prepare_cached("SELECT year, hour, count FROM use_hours")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?, r.get::<_, u32>(2)?)))?;
+        for row in rows {
+            let (year, hour, count) = row?;
+            if let Some(slot) = out.hours.entry(year).or_default().get_mut(hour) {
+                *slot = count;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Brings the history back from this device's usage file if the index has none (it was
+    /// deleted or rebuilt). Returns true if it did.
+    pub fn restore_history(&self, history: &History) -> rusqlite::Result<bool> {
+        if history.is_empty() || !self.history()?.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        for (day, uses) in &history.days {
+            for (md5, count) in uses {
+                tx.execute("INSERT INTO use_days (day, md5, count) VALUES (?1, ?2, ?3)", params![day, md5, count])?;
+            }
+        }
+        for (year, hours) in &history.hours {
+            for (hour, count) in hours.iter().enumerate().filter(|(_, count)| **count > 0) {
+                tx.execute(
+                    "INSERT INTO use_hours (year, hour, count) VALUES (?1, ?2, ?3)",
+                    params![year, hour as i64, count],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Forgets the history. Ranking (the `usage` scores) stays as it is.
+    pub fn clear_history(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("BEGIN; DELETE FROM use_days; DELETE FROM use_hours; COMMIT;")
     }
 
     /// Current (decayed) usage score per meme, for memes that have been used: this
@@ -677,5 +757,43 @@ mod tests {
 
         // Long unused memes drop out.
         assert!(idx.usage_scores(200 * day).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_keeps_every_use_and_survives_a_new_index() {
+        let day = 24 * 3600 * 1000;
+        let start = 1_810_000_000_000; // May 2027, in any time zone
+        let idx = Index::in_memory();
+        idx.upsert_file("a.png", 1, 1, "aaa").unwrap();
+        idx.upsert_file("b.png", 1, 1, "bbb").unwrap();
+        idx.record_use("a.png", start).unwrap();
+        idx.record_use("a.png", start).unwrap();
+        idx.record_use("b.png", start).unwrap();
+        idx.record_use("a.png", start + 100 * day).unwrap();
+
+        // Unlike the score, nothing fades, and deleting the meme doesn't rewrite the past.
+        idx.retain(&HashSet::new()).unwrap();
+        let history = idx.history().unwrap();
+        let days: Vec<_> = history.days.values().collect();
+        assert_eq!(days.len(), 2);
+        assert_eq!((days[0]["aaa"], days[0]["bbb"], days[1]["aaa"]), (2, 1, 1));
+        assert!(history.days.keys().all(|d| d.len() == 10 && d.starts_with("2027-")));
+        assert_eq!(history.hours.keys().collect::<Vec<_>>(), vec!["2027"]);
+        assert_eq!(history.hours["2027"].iter().sum::<u32>(), 4);
+
+        // A lost index gets it back from the usage file, but never over what it has.
+        let json = serde_json::to_vec(&history).unwrap();
+        let saved: History = serde_json::from_slice(&json).unwrap();
+        let fresh = Index::in_memory();
+        assert!(fresh.restore_history(&saved).unwrap());
+        assert_eq!(fresh.history().unwrap(), history);
+        assert!(!fresh.restore_history(&saved).unwrap());
+        assert_eq!(fresh.history().unwrap(), history);
+
+        // Clearing it leaves ranking alone.
+        idx.upsert_file("a.png", 1, 1, "aaa").unwrap();
+        idx.clear_history().unwrap();
+        assert!(idx.history().unwrap().is_empty());
+        assert!(idx.usage_scores(start + 100 * day).unwrap().contains_key("a.png"));
     }
 }

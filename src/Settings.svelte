@@ -100,6 +100,7 @@
     { section: "general", title: "Pane size", words: "window width height bigger smaller large", find: "Pane size" },
     { section: "general", title: "Scroll back to top", words: "reset position remember", find: "Scroll back to top" },
     { section: "general", title: "Launch at login", words: "startup start boot autostart open automatically", find: "Launch at login" },
+    { section: "general", title: "Meme history", words: "usage stats statistics wrapped recap count clear delete privacy", find: "Meme history" },
     { section: "about", title: "Run setup again", words: "wizard onboarding first run preferences questions welcome", find: "Run Setup Again" },
     { section: "about", title: "Take the tour", words: "tour onboarding welcome intro tutorial help features guide", find: "Take the Tour" },
     {
@@ -251,6 +252,16 @@
     act(async () => {
       confirmRemoveSmart = false;
       smart = await invoke<SmartInfo>("remove_smart_data");
+    });
+
+  let confirmClearHistory = $state(false);
+  let historyCleared = $state(false);
+
+  const clearHistory = () =>
+    act(async () => {
+      confirmClearHistory = false;
+      await invoke("clear_use_history");
+      historyCleared = true;
     });
 
   const TAG_MODES: { id: TagMode; label: string; about: string }[] = [
@@ -925,6 +936,30 @@
             onclick={toggleAutostart}
             disabled={busy}
           ><span></span></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div>
+            <h3>Meme history</h3>
+            <p>
+              {#if historyCleared}
+                Cleared this device's history.
+              {:else}
+                memeity counts which memes you use and when, for a yearly recap. It stays on your devices and in your own
+                Drive. Clearing it only affects this device's counts, not which memes show first.
+              {/if}
+            </p>
+          </div>
+          {#if confirmClearHistory}
+            <div class="buttons">
+              <button class="btn ghost sm" onclick={() => (confirmClearHistory = false)}>Cancel</button>
+              <button class="btn primary sm danger" onclick={clearHistory} disabled={busy}>Clear</button>
+            </div>
+          {:else}
+            <button class="btn outline sm danger" onclick={() => (confirmClearHistory = true)} disabled={busy}>Clear…</button>
+          {/if}
         </div>
       </div>
     {:else if section === "account"}

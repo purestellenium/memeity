@@ -12,8 +12,15 @@
 //! File format (version 1):
 //! ```json
 //! { "version": 1, "device": "3f9c2a71b8d0",
-//!   "uses": { "<md5 of the image>": { "score": 2.7, "last_used": 1793935817389 } } }
+//!   "uses": { "<md5 of the image>": { "score": 2.7, "last_used": 1793935817389 } },
+//!   "history": {                           // omitted while empty
+//!     "days": { "2027-01-31": { "<md5 of the image>": 3 } },
+//!     "hours": { "2027": [0, 0, 5, …] } } } // 24 counts, midnight first
 //! ```
+//!
+//! `history` counts the same uses without forgetting them, in the device's local time,
+//! for a yearly recap. Like the rest it only goes to the user's own Drive. Ranking never
+//! looks at it, and versions before it ignore it.
 
 use crate::config::write_atomic;
 use crate::sidecar::META_DIR;
@@ -41,6 +48,25 @@ pub struct UsageFile {
     pub device: String,
     #[serde(default)]
     pub uses: BTreeMap<String, Use>,
+    #[serde(default, skip_serializing_if = "History::is_empty")]
+    pub history: History,
+}
+
+/// Exact counts of this device's uses, kept for good.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct History {
+    /// Day (2027-01-31) -> content hash -> uses that day.
+    #[serde(default)]
+    pub days: BTreeMap<String, BTreeMap<String, u32>>,
+    /// Year (2027) -> uses in each hour of the day.
+    #[serde(default)]
+    pub hours: BTreeMap<String, [u32; 24]>,
+}
+
+impl History {
+    pub fn is_empty(&self) -> bool {
+        self.days.is_empty() && self.hours.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -92,12 +118,12 @@ pub fn schedule_flush(app: &AppHandle) {
 pub fn flush(app: &AppHandle) -> bool {
     let Some((_, root)) = sync_target(app) else { return false };
     let device = device_id(app);
-    let uses = {
+    let (uses, history) = {
         let state = app.state::<AppState>();
         let index = state.index.lock().unwrap();
         let Some(idx) = index.as_ref() else { return false };
-        match idx.own_usage(crate::now_ms()) {
-            Ok(rows) => rows,
+        match idx.own_usage(crate::now_ms()).and_then(|uses| Ok((uses, idx.history()?))) {
+            Ok(both) => both,
             Err(e) => {
                 log::warn!("couldn't read usage: {e}");
                 return false;
@@ -105,10 +131,10 @@ pub fn flush(app: &AppHandle) -> bool {
         }
     };
     let path = file_path(&root, &device);
-    if uses.is_empty() && !path.exists() {
+    if uses.is_empty() && history.is_empty() && !path.exists() {
         return false;
     }
-    let file = UsageFile { version: VERSION, device, uses };
+    let file = UsageFile { version: VERSION, device, uses, history };
     let bytes = serde_json::to_vec(&file).expect("usage serializes");
     if std::fs::read(&path).is_ok_and(|old| old == bytes) {
         return false;
@@ -123,20 +149,34 @@ pub fn flush(app: &AppHandle) -> bool {
     }
 }
 
-/// Reads the other devices' usage files into the index. Called at startup and after
-/// a sync brought something new.
+/// Forgets this device's use history, here and in its synced file.
+#[tauri::command(async)]
+pub fn clear_use_history(app: AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let index = state.index.lock().unwrap();
+        let idx = index.as_ref().ok_or("The search index isn't open.")?;
+        idx.clear_history().map_err(|e| e.to_string())?;
+    }
+    if flush(&app) {
+        sync::trigger(&app);
+    }
+    Ok(())
+}
+
+/// Reads the other devices' usage files into the index (and this device's own history, if
+/// the index lost it). Called at startup and after a sync brought something new.
 pub fn load_remote(app: &AppHandle) {
     let Some((_, root)) = sync_target(app) else { return };
     let own = device_id(app);
     let mut files: Vec<(String, BTreeMap<String, Use>)> = Vec::new();
+    let mut own_history = History::default();
     if let Ok(entries) = std::fs::read_dir(root.join(META_DIR)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(device) = device_of(&name) else { continue };
-            if device == own {
-                continue;
-            }
             match std::fs::read(entry.path()).map(|b| serde_json::from_slice::<UsageFile>(&b)) {
+                Ok(Ok(file)) if device == own => own_history = file.history,
                 Ok(Ok(file)) => files.push((device.to_string(), file.uses)),
                 Ok(Err(e)) => log::warn!("skipping unreadable {name}: {e}"),
                 Err(_) => {}
@@ -146,6 +186,11 @@ pub fn load_remote(app: &AppHandle) {
     let state = app.state::<AppState>();
     let index = state.index.lock().unwrap();
     let Some(idx) = index.as_ref() else { return };
+    match idx.restore_history(&own_history) {
+        Ok(true) => log::info!("restored this device's use history from its synced file"),
+        Ok(false) => {}
+        Err(e) => log::warn!("couldn't restore use history: {e}"),
+    }
     let devices: HashSet<String> = files.iter().map(|(d, _)| d.clone()).collect();
     for (device, uses) in &files {
         if let Err(e) = idx.set_remote_usage(device, uses) {
@@ -173,5 +218,7 @@ mod tests {
     fn reads_files_with_missing_fields() {
         let f: UsageFile = serde_json::from_str(r#"{"uses":{"abc":{"score":1.5,"last_used":5}}}"#).unwrap();
         assert_eq!(f.uses["abc"], Use { score: 1.5, last_used: 5 });
+        assert!(f.history.is_empty());
+        assert!(!serde_json::to_string(&f).unwrap().contains("history"));
     }
 }

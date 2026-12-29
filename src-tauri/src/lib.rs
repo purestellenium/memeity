@@ -832,7 +832,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Counts a copy/paste towards "recently & frequently used".
+/// Counts a copy/paste towards "recently & frequently used", and in the use history.
 fn record_use(app: &AppHandle, path: &std::path::Path) {
     let Some((_, root)) = sync_target(app) else { return };
     let Ok(rel) = path.strip_prefix(&root) else { return };
@@ -1748,6 +1748,7 @@ pub fn run() {
             smart::undo_auto_tags,
             smart::remove_smart_data,
             settings::reread_all_text,
+            usage::clear_use_history,
             settings::open_link,
             import::import_bytes,
             import::import_url,

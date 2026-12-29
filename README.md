@@ -36,7 +36,7 @@ memeity aims to fix this issue by hosting all of your memes on Google Drive - sy
 - **Quick & powerful built-in editor**: edit and markup your memes & templates in an instant, right inside the memeity pane.
 - **Automatic updates**: memeity handles all of its own updates, so you'll never have to worry about keeping up to date again.
 - **Cross-platform**: memeity runs on Windows, macOS and Linux (x86-64 and ARM64), with a web-based client planned.
-- **No telemetry**: memeity never phones home - I don't need your data, silly! (The exceptions: GIF search, when you search Tenor, sends your search text to Tenor (Google) - and only then; adding a meme from a link fetches it from that site; and the one-time model downloads for text recognition and smart search.)
+- **No telemetry**: memeity never phones home - I don't need your data, silly! It does count which memes you use and when, for a yearly recap, but that stays on your devices and in your own Drive, and you can clear it in Settings. (The exceptions: GIF search, when you search Tenor, sends your search text to Tenor (Google) - and only then; adding a meme from a link fetches it from that site; and the one-time model downloads for text recognition and smart search.)
 
 ## Installation
 Grab the [latest release](https://github.com/purestellenium/memeity/releases/latest) for your platform:
